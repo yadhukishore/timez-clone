@@ -17,6 +17,8 @@ pub struct TimerStateInner {
     pub running_task_id: Option<i64>,
     /// When the current timer was started (local clock)
     pub timer_started_at: Option<chrono::DateTime<Utc>>,
+    /// When the current timer was started (ISO timestamp for backend sync)
+    pub client_started_at: Option<String>,
     /// Last task id we ran (used for resume)
     pub last_task_id: Option<i64>,
     /// Last time we synced with the external API
@@ -35,6 +37,7 @@ impl TimerStateInner {
             cached_tasks: vec![],
             running_task_id: None,
             timer_started_at: None,
+            client_started_at: None,
             last_task_id: None,
             last_sync_at: chrono::DateTime::<Utc>::MIN_UTC,
             base_elapsed: std::collections::HashMap::new(),
@@ -76,25 +79,6 @@ impl TimerStateInner {
                 base_elapsed.insert(t.id, t.elapsed_secs);
             }
 
-            // If a task is running according to API, adopt that state
-            if let Some(running) = tasks.iter().find(|t| t.running) {
-                if self.running_task_id.is_none() {
-                    self.running_task_id = Some(running.id);
-                    self.timer_started_at = Some(Utc::now());
-                    self.last_task_id = Some(running.id);
-                }
-                // Subtract the live elapsed that API already includes
-                // so we don't double-count
-                if self.running_task_id == Some(running.id) {
-                    if let Ok(status) = api::get_status(token) {
-                        let api_live = status.elapsed_seconds.unwrap_or(0);
-                        if let Some(base) = base_elapsed.get_mut(&running.id) {
-                            *base = running.elapsed_secs - api_live;
-                        }
-                    }
-                }
-            }
-
             self.base_elapsed = base_elapsed;
             self.cached_tasks = tasks
                 .into_iter()
@@ -110,7 +94,7 @@ impl TimerStateInner {
         }
     }
 
-    /// Start a timer for a task (calls API + updates local state)
+    /// Start a timer for a task locally. Backend is updated on stop/sync.
     pub fn start_task(&mut self, task_id: i64, token: &Option<String>) -> Result<(), String> {
         // Stop current task first if one is running
         if let Some(current_id) = self.running_task_id {
@@ -121,9 +105,10 @@ impl TimerStateInner {
             }
         }
 
-        api::start_timer(task_id, token)?;
+        let now = Utc::now();
         self.running_task_id = Some(task_id);
-        self.timer_started_at = Some(Utc::now());
+        self.timer_started_at = Some(now);
+        self.client_started_at = Some(now.to_rfc3339());
         self.last_task_id = Some(task_id);
         Ok(())
     }
@@ -135,9 +120,10 @@ impl TimerStateInner {
         *base += idle_secs;
 
         // Start the timer so it keeps running
-        api::start_timer(task_id, token)?;
+        let now = Utc::now();
         self.running_task_id = Some(task_id);
-        self.timer_started_at = Some(Utc::now());
+        self.timer_started_at = Some(now);
+        self.client_started_at = Some(now.to_rfc3339());
         self.last_task_id = Some(task_id);
         Ok(())
     }
@@ -152,16 +138,42 @@ impl TimerStateInner {
             }
             self.running_task_id = None;
             self.timer_started_at = None;
+            self.client_started_at = None;
             self.last_task_id = Some(task_id);
             return Some(task_id);
         }
         None
     }
 
-    /// Stop the currently running timer (calls API + updates local state)
+    /// Stop the currently running timer and sync cumulative time to backend.
     pub fn stop_current(&mut self, token: &Option<String>) -> Result<(), String> {
-        if let Some(task_id) = self.stop_current_local() {
-            api::stop_timer(task_id, token)?;
+        if let Some(task_id) = self.running_task_id {
+            let live_elapsed = self
+                .timer_started_at
+                .map(|started| (Utc::now() - started).num_seconds().max(0))
+                .unwrap_or(0);
+            let base_elapsed = self.base_elapsed.get(&task_id).copied().unwrap_or(0);
+            let total_elapsed = base_elapsed + live_elapsed;
+            let client_started = self
+                .client_started_at
+                .clone()
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            let client_stopped = Utc::now().to_rfc3339();
+
+            self.stop_current_local();
+
+            if total_elapsed > 0 {
+                let response = api::sync_time(
+                    task_id,
+                    total_elapsed,
+                    &client_started,
+                    Some(&client_stopped),
+                    token,
+                )?;
+                if response.task_id == task_id {
+                    self.base_elapsed.insert(task_id, total_elapsed);
+                }
+            }
         }
         Ok(())
     }

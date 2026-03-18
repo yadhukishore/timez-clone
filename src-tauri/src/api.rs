@@ -60,6 +60,14 @@ pub struct SummaryReport {
     pub total_seconds: i64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SyncTimeResponse {
+    pub id: i64,
+    pub task_id: i64,
+    pub duration: Option<i64>,
+    pub is_synced: bool,
+}
+
 /// Send Google ID token to backend, receive access token + user info
 pub fn google_login(google_id_token: &str) -> Result<AuthResponse, String> {
     let resp = ureq::post(&format!("{}/api/auth/google", BASE_URL))
@@ -77,7 +85,7 @@ pub fn get_me(token: &str) -> Result<crate::models::AuthUser, String> {
     resp.into_json().map_err(|e| format!("Parse error: {}", e))
 }
 
-/// Fetches tasks, merges with summary (elapsed) and status (running).
+/// Fetches tasks and merges them with summary totals.
 pub fn list_tasks(token: &Option<String>) -> Result<Vec<Task>, String> {
     let mut req = ureq::get(&format!("{}/api/tasks", BASE_URL));
     if let Some(header) = auth_header(token) {
@@ -96,53 +104,41 @@ pub fn list_tasks(token: &Option<String>) -> Result<Vec<Task>, String> {
         summary_map.insert(st.task_id, st.total_seconds);
     }
 
-    // Get running status
-    let status = get_status(token).ok();
-    let (running_task_id, running_elapsed) = match status.as_ref().filter(|s| s.running) {
-        Some(s) => (
-            s.task.as_ref().map(|t| t.id),
-            s.elapsed_seconds.unwrap_or(0),
-        ),
-        None => (None, 0),
-    };
-
     let mut tasks = Vec::with_capacity(api_tasks.len());
     for t in api_tasks {
-        let is_running = running_task_id == Some(t.id);
         let summary_elapsed = summary_map.get(&t.id).copied().unwrap_or(0);
-        let elapsed = if is_running {
-            summary_elapsed + running_elapsed
-        } else {
-            summary_elapsed
-        };
         tasks.push(Task {
             id: t.id,
             name: t.name,
             budget_secs: ((t.max_hours.unwrap_or(8.0)) * 3600.0) as i64,
-            elapsed_secs: elapsed,
-            running: is_running,
+            elapsed_secs: summary_elapsed,
+            running: false,
         });
     }
 
     Ok(tasks)
 }
 
-pub fn start_timer(task_id: i64, token: &Option<String>) -> Result<(), String> {
-    let mut req = ureq::post(&format!("{}/api/tasks/{}/start", BASE_URL, task_id));
+pub fn sync_time(
+    task_id: i64,
+    elapsed_seconds: i64,
+    client_started_at: &str,
+    client_stopped_at: Option<&str>,
+    token: &Option<String>,
+) -> Result<SyncTimeResponse, String> {
+    let mut req = ureq::post(&format!("{}/api/tasks/sync-time", BASE_URL));
     if let Some(header) = auth_header(token) {
         req = req.set("Authorization", &header);
     }
-    req.call().map_err(|e| format!("API error: {}", e))?;
-    Ok(())
-}
-
-pub fn stop_timer(task_id: i64, token: &Option<String>) -> Result<(), String> {
-    let mut req = ureq::post(&format!("{}/api/tasks/{}/stop", BASE_URL, task_id));
-    if let Some(header) = auth_header(token) {
-        req = req.set("Authorization", &header);
-    }
-    req.call().map_err(|e| format!("API error: {}", e))?;
-    Ok(())
+    let resp = req
+        .send_json(ureq::json!({
+            "task_id": task_id,
+            "elapsed_seconds": elapsed_seconds,
+            "client_started_at": client_started_at,
+            "client_stopped_at": client_stopped_at,
+        }))
+        .map_err(|e| format!("API error: {}", e))?;
+    resp.into_json().map_err(|e| format!("Parse error: {}", e))
 }
 
 pub fn get_status(token: &Option<String>) -> Result<ApiStatus, String> {

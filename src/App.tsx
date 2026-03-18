@@ -61,7 +61,7 @@ function App() {
 
   const refreshTasks = useCallback(async () => {
     try {
-      const result = await invoke<Task[]>("list_tasks");
+      const result = await invoke<Task[]>("refresh_tasks");
       setTasks(result);
     } catch {
       // API may be unreachable
@@ -122,12 +122,16 @@ function App() {
 
   const toggleTimer = async (taskId: number) => {
     const task = tasks.find((t) => t.id === taskId);
-    if (task?.running) {
-      const result = await invoke<Task[]>("stop_timer");
-      setTasks(result);
-    } else {
-      const result = await invoke<Task[]>("start_timer", { taskId });
-      setTasks(result);
+    try {
+      if (task?.running) {
+        const result = await invoke<Task[]>("stop_timer");
+        setTasks(result);
+      } else {
+        const result = await invoke<Task[]>("start_timer", { taskId });
+        setTasks(result);
+      }
+    } catch {
+      await refreshTasks();
     }
     setSelectedTaskId(taskId);
   };
